@@ -17,4 +17,55 @@
 
 ## 状态
 
-初始化阶段。P0 目标：打通「GitHub 事件 → 任务 → 沙箱 → 产物 → 人审」主干。
+P0 第 1 步已完成：**GitHub issue webhook → Go 控制面 → Temporal workflow → worker → UI 可见结果**。
+
+已实现：
+
+- `POST /webhooks/github`：复用 `palantir/go-githubapp`（最小代码集拷贝，见 `third_party/`）
+  完成签名校验与事件分发；
+- `issues.opened` 转成 Temporal workflow，activity 返回固定结果，可在 Temporal UI 查看；
+- 用 `X-GitHub-Delivery` 派生 workflow ID，`REJECT_DUPLICATE` + `FAIL` 双策略去重
+  （覆盖运行中与完成后重放）；
+- 只有 Temporal 接受 workflow 之后才向 GitHub 返回成功；Temporal 不可用返回 5xx 触发重试。
+
+下一步：OpenHands 沙箱 → MinIO 产物存储 → 人工审批。
+
+## 快速开始
+
+完整步骤（含 Temporal 开发服务器安装、两条验收场景、真实 GitHub App 接入）见
+[`docs/runbook.md`](./docs/runbook.md)。
+
+```bash
+# 终端 A：Temporal 开发服务器（无需 Docker）
+./bin/temporal.exe server start-dev --db-filename ./.temporal/dev.db
+
+# 终端 B：worker
+go run ./cmd/worker
+
+# 终端 C：控制面
+cp .env.example .env && set -a && source .env && set +a
+go run ./cmd/herosd
+
+# 发一条带签名的 issues.opened
+go run ./scripts/send-webhook -delivery 11111111-1111-1111-1111-111111111111
+```
+
+然后打开 <http://localhost:8233>，查看 workflow `gh-issues-opened-11111111-1111-1111-1111-111111111111`。
+
+## 目录
+
+```
+cmd/herosd/            控制面 HTTP 服务（/healthz, /readyz, /webhooks/github）
+cmd/worker/            Temporal worker
+internal/config/       环境变量配置
+internal/githubwebhook/ go-githubapp 适配层：签名校验后的 issue 事件 → workflow
+internal/task/         共享数据契约、workflow ID 派生与校验
+internal/workflow/     Temporal workflow 定义
+internal/activity/     Temporal activity 实现
+internal/temporal/     Temporal client 与 IssueStarter 适配器
+scripts/send-webhook/  带签名的 webhook 冒烟/验收脚本
+third_party/           拷贝二开的第三方代码（含 ORIGIN.md / PATCH.md）
+docs/runbook.md        启动、验收与排障手册
+```
+
+第三方复用记录见 [`THIRD_PARTY.md`](./THIRD_PARTY.md)；编码约定见 [`项目编码要求.md`](./项目编码要求.md)。

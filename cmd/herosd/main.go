@@ -1,0 +1,107 @@
+// Command herosd is the Hero-Agent control plane HTTP server.
+//
+// It only receives GitHub webhooks, verifies their signature and starts
+// Temporal workflows. Everything slow happens in cmd/worker.
+package main
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/chi/v5/middleware"
+	"go.temporal.io/sdk/client"
+
+	"github.com/641-git641/Hero-Agent/internal/config"
+	"github.com/641-git641/Hero-Agent/internal/githubwebhook"
+	"github.com/641-git641/Hero-Agent/internal/temporal"
+)
+
+func main() {
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	cfg := config.Load()
+	if err := cfg.ValidateWebhook(); err != nil {
+		logger.Error("invalid configuration", "error", err)
+		os.Exit(1)
+	}
+
+	tc, err := temporal.Dial(cfg.TemporalAddress, cfg.TemporalNamespace)
+	if err != nil {
+		logger.Error("create Temporal client failed", "error", err)
+		os.Exit(1)
+	}
+	defer tc.Close()
+
+	starter := temporal.NewIssueStarter(tc, cfg.TemporalTaskQueue)
+
+	r := chi.NewRouter()
+	r.Use(middleware.RequestID)
+	r.Use(middleware.RealIP)
+	r.Use(middleware.Recoverer)
+
+	r.Get("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = w.Write([]byte("ok\n"))
+	})
+
+	r.Get("/readyz", func(w http.ResponseWriter, req *http.Request) {
+		ctx, cancel := context.WithTimeout(req.Context(), 2*time.Second)
+		defer cancel()
+		if _, err := tc.CheckHealth(ctx, &client.CheckHealthRequest{}); err != nil {
+			logger.Warn("readiness check failed", "error", err)
+			http.Error(w, "temporal unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = w.Write([]byte("ok\n"))
+	})
+
+	r.Mount("/webhooks/github", githubwebhook.NewWebhookRouter(githubwebhook.RouterOptions{
+		Secret:       cfg.GitHubWebhookSecret,
+		Starter:      starter,
+		Logger:       logger,
+		StartTimeout: cfg.WebhookStartTimeout,
+	}))
+
+	srv := &http.Server{
+		Addr:              cfg.HTTPAddr,
+		Handler:           r,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	go func() {
+		logger.Info("control plane listening",
+			"addr", cfg.HTTPAddr,
+			"temporal", cfg.TemporalAddress,
+			"namespace", cfg.TemporalNamespace,
+			"taskQueue", cfg.TemporalTaskQueue,
+		)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			logger.Error("http server failed", "error", err)
+			stop()
+		}
+	}()
+
+	<-ctx.Done()
+	logger.Info("shutting down control plane")
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		logger.Error("graceful shutdown failed", "error", err)
+		os.Exit(1)
+	}
+}

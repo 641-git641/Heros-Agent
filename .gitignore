@@ -40,3 +40,6 @@ Thumbs.db
 # Local runtime
 /tmp/
 /artifacts/
+
+# Temporal dev server local state
+.temporal/
