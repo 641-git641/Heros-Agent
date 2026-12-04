@@ -13,6 +13,7 @@
 | Go | ≥ 1.26 | `go version` 确认；本仓库 `go.mod` 为 1.26.5 |
 | Temporal CLI | v1.10.1 | 提供 `temporal server start-dev`（内含 Web UI，无需 Docker） |
 | curl | 任意 | 冒烟测试；Windows 上 Git Bash 自带 |
+| Docker Desktop + WSL2 | 任意 | **P0 不需要**（控制面与 worker 都不碰 Docker）；P1 沙箱阶段才需要，本机当前未启动 |
 
 模块代理默认使用 `GOPROXY=https://goproxy.cn,direct`（本机已配置）。`proxy.golang.org` 在部分网络不可达。
 

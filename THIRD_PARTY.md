@@ -31,5 +31,6 @@
 
 ## 计划中（尚未引入）
 
-OpenHands、MinIO、OPA、LiteLLM、Langfuse、Trivy/Syft/Grype/Cosign、HolmesGPT、Open Code Review。
-引入时按 [`项目编码要求.md`](./项目编码要求.md) 的复用评估模板补记录。
+完整选型、版本、许可证与集成边界见 [`docs/tech-selection.md`](./docs/tech-selection.md)。引入时按 [`项目编码要求.md`](./项目编码要求.md) §3 补 `third_party/` 记录，直接依赖写入 `go.mod` / Python lock。
+
+已确认的排除项：MinIO Server 上游已归档（2026-04-24）、社区版 AGPL-3.0 且仅源码发布，不作为对象存储服务端基线；`minio/minio-go` 客户端（Apache-2.0）保留。对象存储服务端待定，SeaweedFS 首选。

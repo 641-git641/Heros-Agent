@@ -6,12 +6,12 @@
 
 - **控制面（Go）**：GitHub App 接入、Temporal 编排、配置/审批/审计、策略门禁
 - **数据面（Python）**：编码（OpenHands）、评审（Open Code Review）、运维调查（HolmesGPT）
-- **基础设施**：PostgreSQL、Temporal、MinIO、LiteLLM、Langfuse
+- **基础设施**：PostgreSQL、Temporal、S3 兼容对象存储（SeaweedFS / 外部 S3）、LiteLLM、Langfuse
 
 ## 设计约束
 
 1. Agent 只产出 artifact（patch、报告、trajectory），合并、部署、回滚由确定性系统执行。
-2. 大对象进 MinIO，Temporal payload 只传 ID 和 URI。
+2. 大对象进 S3 兼容对象存储，Temporal payload 只传 ID 和 URI。
 3. Go 控制面不碰 agent loop 和 docker socket，Python 数据面不碰业务编排和 GitHub 写操作。
 4. 不可信输入（issue 正文、PR 评论、日志）不进入高权限上下文。
 
@@ -28,7 +28,7 @@ P0 第 1 步已完成：**GitHub issue webhook → Go 控制面 → Temporal wor
   （覆盖运行中与完成后重放）；
 - 只有 Temporal 接受 workflow 之后才向 GitHub 返回成功；Temporal 不可用返回 5xx 触发重试。
 
-下一步：OpenHands 沙箱 → MinIO 产物存储 → 人工审批。
+下一步：OpenHands 沙箱 → S3 产物存储 → 人工审批。各 agent 组件的选型、版本与边界见 [`docs/tech-selection.md`](./docs/tech-selection.md)。
 
 ## 快速开始
 
@@ -66,6 +66,7 @@ internal/temporal/     Temporal client 与 IssueStarter 适配器
 scripts/send-webhook/  带签名的 webhook 冒烟/验收脚本
 third_party/           拷贝二开的第三方代码（含 ORIGIN.md / PATCH.md）
 docs/runbook.md        启动、验收与排障手册
+docs/tech-selection.md 各 agent 组件选型、复用方式与边界
 ```
 
 第三方复用记录见 [`THIRD_PARTY.md`](./THIRD_PARTY.md)；编码约定见 [`项目编码要求.md`](./项目编码要求.md)。
