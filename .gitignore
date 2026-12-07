@@ -28,6 +28,7 @@ web/dist/
 .env
 .env.*
 !.env.example
+!.env.compose.example
 *.pem
 *.key
 
@@ -40,3 +41,6 @@ Thumbs.db
 # Local runtime
 /tmp/
 /artifacts/
+
+# Temporal dev server local state
+.temporal/
