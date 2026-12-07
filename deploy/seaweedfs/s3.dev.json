@@ -1,0 +1,14 @@
+{
+  "identities": [
+    {
+      "name": "heros",
+      "credentials": [
+        {
+          "accessKey": "heros",
+          "secretKey": "heros-dev-secret"
+        }
+      ],
+      "actions": ["Admin", "Read", "Write"]
+    }
+  ]
+}

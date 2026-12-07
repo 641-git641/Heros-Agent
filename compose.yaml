@@ -1,0 +1,293 @@
+name: heros
+
+# Local development stack. Production should pin every image by digest, use
+# managed Postgres/Temporal/S3, and replace every default credential below.
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-build: &default-build
+  context: .
+  args:
+    VERSION: ${HERO_VERSION:-dev}
+    COMMIT: ${HERO_COMMIT:-unknown}
+    GOPROXY: ${GOPROXY:-https://goproxy.cn,direct}
+
+x-go-service: &go-service
+  restart: unless-stopped
+  init: true
+  read_only: true
+  tmpfs:
+    - /tmp
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  logging: *default-logging
+  networks:
+    - backend
+
+x-one-shot: &one-shot
+  restart: "no"
+  init: true
+  read_only: true
+  tmpfs:
+    - /tmp
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  logging: *default-logging
+  networks:
+    - backend
+
+x-database-url: &database-url "postgres://${POSTGRES_USER:-heros}:${POSTGRES_PASSWORD:-heros-dev-secret}@postgres:5432/${POSTGRES_DB:-heros}?sslmode=disable"
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-heros}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-heros-dev-secret}
+      POSTGRES_DB: ${POSTGRES_DB:-heros}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./deploy/postgres/init:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    stop_grace_period: 30s
+    logging: *default-logging
+    networks:
+      - backend
+
+  seaweedfs:
+    image: chrislusf/seaweedfs:4.56
+    restart: unless-stopped
+    command:
+      - server
+      - -dir=/data
+      - -s3
+      - -s3.port=8333
+      - -s3.config=/etc/seaweedfs/s3.json
+      - -master.port=9333
+      - -volume.port=8080
+      - -filer.port=8888
+    volumes:
+      - seaweedfs_data:/data
+      # Development credentials only. Replace this file and the s3init
+      # environment together for any shared environment.
+      - ./deploy/seaweedfs/s3.dev.json:/etc/seaweedfs/s3.json:ro
+    ports:
+      - "127.0.0.1:${SEAWEEDFS_S3_PORT:-8333}:8333"
+      - "127.0.0.1:${SEAWEEDFS_MASTER_PORT:-9333}:9333"
+      - "127.0.0.1:${SEAWEEDFS_FILER_PORT:-8888}:8888"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:9333/cluster/status >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+    stop_grace_period: 30s
+    logging: *default-logging
+    networks:
+      - backend
+
+  temporal-init:
+    image: temporalio/admin-tools:1.32.2
+    <<: *one-shot
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        temporal-sql-tool --plugin postgres12 --ep postgres --port 5432 --user "${POSTGRES_USER:-heros}" --password "${POSTGRES_PASSWORD:-heros-dev-secret}" --db temporal setup-schema -v 0.0 || true
+        temporal-sql-tool --plugin postgres12 --ep postgres --port 5432 --user "${POSTGRES_USER:-heros}" --password "${POSTGRES_PASSWORD:-heros-dev-secret}" --db temporal update-schema -d /etc/temporal/schema/postgresql/v12/temporal/versioned
+        temporal-sql-tool --plugin postgres12 --ep postgres --port 5432 --user "${POSTGRES_USER:-heros}" --password "${POSTGRES_PASSWORD:-heros-dev-secret}" --db temporal_visibility setup-schema -v 0.0 || true
+        temporal-sql-tool --plugin postgres12 --ep postgres --port 5432 --user "${POSTGRES_USER:-heros}" --password "${POSTGRES_PASSWORD:-heros-dev-secret}" --db temporal_visibility update-schema -d /etc/temporal/schema/postgresql/v12/visibility/versioned
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  temporal:
+    image: temporalio/server:1.32.2
+    restart: unless-stopped
+    environment:
+      DB: postgres12
+      DB_PORT: 5432
+      POSTGRES_USER: ${POSTGRES_USER:-heros}
+      POSTGRES_PWD: ${POSTGRES_PASSWORD:-heros-dev-secret}
+      POSTGRES_SEEDS: postgres
+    volumes:
+      - ./deploy/temporal/dynamicconfig:/etc/temporal/config/dynamicconfig:ro
+    depends_on:
+      temporal-init:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:${TEMPORAL_PORT:-7233}:7233"
+    stop_grace_period: 30s
+    logging: *default-logging
+    networks:
+      - backend
+
+  temporal-namespace:
+    image: temporalio/admin-tools:1.32.2
+    <<: *one-shot
+    environment:
+      HOME: /tmp
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        for i in $(seq 1 30); do
+          if temporal operator namespace describe --namespace default --address temporal:7233 >/dev/null 2>&1; then
+            exit 0
+          fi
+          if temporal operator namespace create --namespace default --address temporal:7233 >/dev/null 2>&1; then
+            exit 0
+          fi
+          sleep 1
+        done
+        echo "temporal namespace default did not become ready" >&2
+        exit 1
+    depends_on:
+      temporal:
+        condition: service_started
+
+  temporal-ui:
+    image: temporalio/ui:2.56.4
+    restart: unless-stopped
+    environment:
+      TEMPORAL_ADDRESS: temporal:7233
+      TEMPORAL_CORS_ORIGINS: http://localhost:8233
+    depends_on:
+      temporal:
+        condition: service_started
+    ports:
+      - "127.0.0.1:${TEMPORAL_UI_PORT:-8233}:8080"
+    logging: *default-logging
+    networks:
+      - backend
+
+  migrate:
+    build:
+      <<: *default-build
+      target: migrate
+    image: heros/migrate:${HERO_VERSION:-dev}
+    <<: *one-shot
+    command: ["up"]
+    environment:
+      HERO_DATABASE_URL: *database-url
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  s3init:
+    build:
+      <<: *default-build
+      target: s3init
+    image: heros/s3init:${HERO_VERSION:-dev}
+    <<: *one-shot
+    environment:
+      HERO_S3_ENDPOINT: seaweedfs:8333
+      HERO_S3_ACCESS_KEY: heros
+      HERO_S3_SECRET_KEY: heros-dev-secret
+      HERO_S3_BUCKET: ${HERO_S3_BUCKET:-heros-artifacts}
+      HERO_S3_USE_SSL: "false"
+    depends_on:
+      seaweedfs:
+        condition: service_healthy
+
+  agentd:
+    build:
+      <<: *default-build
+      target: agentd
+    image: heros/agentd:${HERO_VERSION:-dev}
+    <<: *go-service
+    environment:
+      HERO_AGENTD_ADDR: ":8090"
+      HERO_AGENTD_AUTH_TOKEN: ${HERO_AGENT_ADAPTER_TOKEN:-local-dev-agent-token}
+      HERO_AGENTD_RUNTIME: echo
+      HERO_AGENTD_TASK_TIMEOUT: 5m
+    ports:
+      - "127.0.0.1:${HERO_AGENTD_PORT:-8090}:8090"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8090/healthz >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+    # P1: OpenHands sandbox orchestration needs the Docker socket. Mount it
+    # only on a dedicated host and give the container user the host docker
+    # group; do not mount it into herosd or worker.
+    # volumes:
+    #   - /var/run/docker.sock:/var/run/docker.sock
+
+  worker:
+    build:
+      <<: *default-build
+      target: worker
+    image: heros/worker:${HERO_VERSION:-dev}
+    <<: *go-service
+    environment:
+      TEMPORAL_ADDRESS: temporal:7233
+      TEMPORAL_NAMESPACE: ${TEMPORAL_NAMESPACE:-default}
+      HERO_TASK_QUEUE: ${HERO_TASK_QUEUE:-heros-control}
+      HERO_DATABASE_URL: *database-url
+      HERO_AGENT_ADAPTER_URL: http://agentd:8090
+      HERO_AGENT_ADAPTER_TOKEN: ${HERO_AGENT_ADAPTER_TOKEN:-local-dev-agent-token}
+      HERO_AGENT_TASK_TIMEOUT: 5m
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      s3init:
+        condition: service_completed_successfully
+      agentd:
+        condition: service_healthy
+      temporal:
+        condition: service_started
+      temporal-namespace:
+        condition: service_completed_successfully
+
+  herosd:
+    build:
+      <<: *default-build
+      target: herosd
+    image: heros/herosd:${HERO_VERSION:-dev}
+    <<: *go-service
+    environment:
+      HERO_HTTP_ADDR: ":8080"
+      GITHUB_APP_WEBHOOK_SECRET: ${GITHUB_APP_WEBHOOK_SECRET:-local-dev-secret}
+      TEMPORAL_ADDRESS: temporal:7233
+      TEMPORAL_NAMESPACE: ${TEMPORAL_NAMESPACE:-default}
+      HERO_TASK_QUEUE: ${HERO_TASK_QUEUE:-heros-control}
+      HERO_WEBHOOK_START_TIMEOUT: 5s
+      HERO_DATABASE_URL: *database-url
+      HERO_DELIVERY_LEASE: 60s
+    ports:
+      - "127.0.0.1:${HERO_HTTP_PORT:-8080}:8080"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      temporal:
+        condition: service_started
+      temporal-namespace:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/healthz >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+
+volumes:
+  pgdata:
+  seaweedfs_data:
+
+networks:
+  backend:
+    driver: bridge

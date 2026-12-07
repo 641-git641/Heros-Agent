@@ -14,6 +14,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/641-git641/Hero-Agent/internal/store"
 	"github.com/641-git641/Hero-Agent/internal/task"
 )
 
@@ -78,12 +79,18 @@ func newSignedRequest(t *testing.T, secret, event, delivery, body string, signat
 
 func doRequest(t *testing.T, starter IssueStarter, req *http.Request) *httptest.ResponseRecorder {
 	t.Helper()
+	return doRequestWithStore(t, starter, nil, req)
+}
+
+func doRequestWithStore(t *testing.T, starter IssueStarter, deliveries store.DeliveryStore, req *http.Request) *httptest.ResponseRecorder {
+	t.Helper()
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	handler := NewWebhookRouter(RouterOptions{
-		Secret:  testSecret,
-		Starter: starter,
-		Logger:  logger,
+		Secret:     testSecret,
+		Starter:    starter,
+		Logger:     logger,
+		Deliveries: deliveries,
 	})
 
 	rec := httptest.NewRecorder()
@@ -263,5 +270,134 @@ func TestMalformedPayloadIsRejected(t *testing.T) {
 	}
 	if len(starter.calls) != 0 {
 		t.Fatalf("starter calls = %d, want 0", len(starter.calls))
+	}
+}
+
+type fakeStore struct {
+	claim     store.ClaimResult
+	claimErr  error
+	claimed   []store.Claim
+	started   []string
+	failed    []string
+	completed []string
+}
+
+func (f *fakeStore) Claim(_ context.Context, c store.Claim) (store.ClaimResult, error) {
+	f.claimed = append(f.claimed, c)
+	return f.claim, f.claimErr
+}
+
+func (f *fakeStore) MarkStarted(_ context.Context, deliveryID, workflowID, runID string) error {
+	f.started = append(f.started, deliveryID+"|"+workflowID+"|"+runID)
+	return nil
+}
+
+func (f *fakeStore) MarkFailed(_ context.Context, deliveryID string, _ error) error {
+	f.failed = append(f.failed, deliveryID)
+	return nil
+}
+
+func (f *fakeStore) MarkCompleted(_ context.Context, deliveryID string) error {
+	f.completed = append(f.completed, deliveryID)
+	return nil
+}
+
+func (f *fakeStore) Get(context.Context, string) (*store.Delivery, error) {
+	return nil, store.ErrNotFound
+}
+
+func (f *fakeStore) Ping(context.Context) error { return nil }
+
+func TestLedgerDuplicateSkipsTemporal(t *testing.T) {
+	t.Parallel()
+
+	fs := &fakeStore{claim: store.ClaimResult{
+		Duplicate: true,
+		Delivery:  &store.Delivery{WorkflowID: "gh-issues-opened-delivery-7"},
+	}}
+	starter := &fakeStarter{}
+	rec := doRequestWithStore(t, starter, fs, newSignedRequest(t, testSecret, "issues", "delivery-7", openedIssuePayload, ""))
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d (body %s)", rec.Code, http.StatusOK, rec.Body.String())
+	}
+	if len(starter.calls) != 0 {
+		t.Fatalf("starter calls = %d, want 0 for a ledger duplicate", len(starter.calls))
+	}
+	body := decodeBody(t, rec)
+	if body["status"] != "duplicate" {
+		t.Errorf("status body = %v, want duplicate", body["status"])
+	}
+	if body["workflowId"] != "gh-issues-opened-delivery-7" {
+		t.Errorf("workflowId = %v", body["workflowId"])
+	}
+}
+
+func TestLedgerInFlightReturnsRetry(t *testing.T) {
+	t.Parallel()
+
+	fs := &fakeStore{claim: store.ClaimResult{
+		Duplicate: true,
+		Delivery:  &store.Delivery{Status: store.DeliveryReceived},
+	}}
+	starter := &fakeStarter{}
+	rec := doRequestWithStore(t, starter, fs, newSignedRequest(t, testSecret, "issues", "delivery-7b", openedIssuePayload, ""))
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want %d (body %s)", rec.Code, http.StatusServiceUnavailable, rec.Body.String())
+	}
+	if len(starter.calls) != 0 {
+		t.Fatalf("starter calls = %d, want 0 for an in-flight delivery", len(starter.calls))
+	}
+	if body := decodeBody(t, rec); body["status"] != "in_flight" {
+		t.Errorf("status body = %v, want in_flight", body["status"])
+	}
+}
+
+func TestLedgerClaimFailureReturnsServerError(t *testing.T) {
+	t.Parallel()
+
+	fs := &fakeStore{claimErr: errors.New("database unavailable")}
+	starter := &fakeStarter{}
+	rec := doRequestWithStore(t, starter, fs, newSignedRequest(t, testSecret, "issues", "delivery-8", openedIssuePayload, ""))
+
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusInternalServerError)
+	}
+	if len(starter.calls) != 0 {
+		t.Fatalf("starter calls = %d, want 0 when the ledger cannot be claimed", len(starter.calls))
+	}
+}
+
+func TestLedgerMarksStartedAfterTemporalAccept(t *testing.T) {
+	t.Parallel()
+
+	fs := &fakeStore{claim: store.ClaimResult{Delivery: &store.Delivery{Status: store.DeliveryReceived}}}
+	starter := &fakeStarter{}
+	rec := doRequestWithStore(t, starter, fs, newSignedRequest(t, testSecret, "issues", "delivery-9", openedIssuePayload, ""))
+
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, want %d (body %s)", rec.Code, http.StatusAccepted, rec.Body.String())
+	}
+	if len(fs.started) != 1 {
+		t.Fatalf("MarkStarted calls = %d, want 1", len(fs.started))
+	}
+	if !strings.Contains(fs.started[0], "delivery-9|gh-issues-opened-delivery-9") {
+		t.Errorf("MarkStarted arg = %q", fs.started[0])
+	}
+}
+
+func TestLedgerMarksFailedWhenTemporalRejects(t *testing.T) {
+	t.Parallel()
+
+	fs := &fakeStore{claim: store.ClaimResult{Delivery: &store.Delivery{Status: store.DeliveryReceived}}}
+	starter := &fakeStarter{err: errors.New("temporal unavailable")}
+	rec := doRequestWithStore(t, starter, fs, newSignedRequest(t, testSecret, "issues", "delivery-10", openedIssuePayload, ""))
+
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusInternalServerError)
+	}
+	if len(fs.failed) != 1 || fs.failed[0] != "delivery-10" {
+		t.Fatalf("MarkFailed calls = %v, want [delivery-10]", fs.failed)
 	}
 }

@@ -1,0 +1,4 @@
+# Minimal Temporal dynamic config for local development.
+# The server image expects this file at /etc/temporal/config/dynamicconfig/docker.yaml.
+frontend.enableClientVersionCheck:
+  - value: true

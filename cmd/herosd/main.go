@@ -20,6 +20,7 @@ import (
 
 	"github.com/641-git641/Hero-Agent/internal/config"
 	"github.com/641-git641/Hero-Agent/internal/githubwebhook"
+	"github.com/641-git641/Hero-Agent/internal/store"
 	"github.com/641-git641/Hero-Agent/internal/temporal"
 )
 
@@ -32,12 +33,35 @@ func main() {
 		os.Exit(1)
 	}
 
+	if cfg.DatabaseURL != "" && cfg.DeliveryLease <= cfg.WebhookStartTimeout {
+		logger.Error("HERO_DELIVERY_LEASE must be greater than HERO_WEBHOOK_START_TIMEOUT",
+			"lease", cfg.DeliveryLease,
+			"webhookStartTimeout", cfg.WebhookStartTimeout,
+		)
+		os.Exit(1)
+	}
+
 	tc, err := temporal.Dial(cfg.TemporalAddress, cfg.TemporalNamespace)
 	if err != nil {
 		logger.Error("create Temporal client failed", "error", err)
 		os.Exit(1)
 	}
 	defer tc.Close()
+
+	var deliveries store.DeliveryStore
+	if cfg.DatabaseURL != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		pg, err := store.NewPostgres(ctx, cfg.DatabaseURL)
+		cancel()
+		if err != nil {
+			logger.Error("connect to Postgres ledger failed", "error", err)
+			os.Exit(1)
+		}
+		defer pg.Close()
+		deliveries = pg
+	} else {
+		logger.Warn("HERO_DATABASE_URL is empty; delivery ledger is disabled (Temporal-only dedupe)")
+	}
 
 	starter := temporal.NewIssueStarter(tc, cfg.TemporalTaskQueue)
 
@@ -59,15 +83,24 @@ func main() {
 			http.Error(w, "temporal unavailable", http.StatusServiceUnavailable)
 			return
 		}
+		if deliveries != nil {
+			if err := deliveries.Ping(ctx); err != nil {
+				logger.Warn("ledger readiness check failed", "error", err)
+				http.Error(w, "database unavailable", http.StatusServiceUnavailable)
+				return
+			}
+		}
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		_, _ = w.Write([]byte("ok\n"))
 	})
 
 	r.Mount("/webhooks/github", githubwebhook.NewWebhookRouter(githubwebhook.RouterOptions{
-		Secret:       cfg.GitHubWebhookSecret,
-		Starter:      starter,
-		Logger:       logger,
-		StartTimeout: cfg.WebhookStartTimeout,
+		Secret:        cfg.GitHubWebhookSecret,
+		Starter:       starter,
+		Logger:        logger,
+		StartTimeout:  cfg.WebhookStartTimeout,
+		Deliveries:    deliveries,
+		DeliveryLease: cfg.DeliveryLease,
 	}))
 
 	srv := &http.Server{

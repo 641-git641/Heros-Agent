@@ -15,6 +15,7 @@ import (
 
 	"github.com/google/go-github/v90/github"
 
+	"github.com/641-git641/Hero-Agent/internal/store"
 	"github.com/641-git641/Hero-Agent/internal/task"
 	githubapp "github.com/641-git641/Hero-Agent/third_party/go-githubapp/githubapp"
 )
@@ -29,12 +30,21 @@ type IssueStarter interface {
 type IssuesHandler struct {
 	Starter IssueStarter
 	Logger  *slog.Logger
+	// Deliveries is the optional Postgres ledger. When nil, dedupe falls back
+	// to Temporal workflow IDs (P0 behavior).
+	Deliveries store.DeliveryStore
 	// StartTimeout bounds the wait for Temporal acknowledgement. Zero uses
 	// defaultStartTimeout.
 	StartTimeout time.Duration
+	// DeliveryLease bounds how long one request owns a claimed delivery. It
+	// must be longer than StartTimeout. Zero uses defaultDeliveryLease.
+	DeliveryLease time.Duration
 }
 
-const defaultStartTimeout = 5 * time.Second
+const (
+	defaultStartTimeout  = 5 * time.Second
+	defaultDeliveryLease = time.Minute
+)
 
 // Handles reports the GitHub event types this handler subscribes to.
 func (h *IssuesHandler) Handles() []string { return []string{"issues"} }
@@ -82,6 +92,7 @@ func (h *IssuesHandler) Handle(ctx context.Context, eventType, deliveryID string
 	}
 
 	in := task.IssueOpened{
+		TaskID:      deliveryID,
 		DeliveryID:  deliveryID,
 		Action:      action,
 		Repository:  issuesEvent.GetRepo().GetFullName(),
@@ -91,13 +102,69 @@ func (h *IssuesHandler) Handle(ctx context.Context, eventType, deliveryID string
 		Sender:      issuesEvent.GetSender().GetLogin(),
 	}
 
+	if h.Deliveries != nil {
+		claim, err := h.Deliveries.Claim(ctx, store.Claim{
+			DeliveryID:  deliveryID,
+			EventType:   eventType,
+			Repository:  in.Repository,
+			IssueNumber: in.IssueNumber,
+			Lease:       h.deliveryLease(),
+		})
+		if err != nil {
+			h.logger().Error("claim delivery failed", "deliveryId", deliveryID, "error", err)
+			return fmt.Errorf("claim delivery %s: %w", deliveryID, err)
+		}
+		if claim.Duplicate {
+			// A "received" row with an active lease means another request owns
+			// this delivery. Returning 2xx would let GitHub stop retrying even
+			// if that request crashes before starting Temporal, so ask GitHub
+			// to retry after the lease instead.
+			if claim.Delivery != nil && claim.Delivery.Status == store.DeliveryReceived {
+				h.logger().Warn("delivery is in flight; asking GitHub to retry",
+					"deliveryId", deliveryID,
+					"leaseUntil", claim.Delivery.LeaseUntil,
+				)
+				h.respond(ctx, http.StatusServiceUnavailable, response{
+					Status:     "in_flight",
+					DeliveryID: deliveryID,
+					Reason:     "delivery is already being processed; retry after the lease",
+				})
+				return nil
+			}
+
+			workflowID := ""
+			if claim.Delivery != nil {
+				workflowID = claim.Delivery.WorkflowID
+			}
+			if workflowID == "" {
+				workflowID, _ = task.IssueWorkflowID(deliveryID)
+			}
+			h.logger().Info("duplicate delivery ignored by ledger",
+				"deliveryId", deliveryID,
+				"workflowId", workflowID,
+			)
+			h.respond(ctx, http.StatusOK, response{
+				Status:     "duplicate",
+				DeliveryID: deliveryID,
+				WorkflowID: workflowID,
+			})
+			return nil
+		}
+	}
+
 	startCtx, cancel := context.WithTimeout(ctx, h.startTimeout())
 	defer cancel()
 
 	outcome, err := h.Starter.StartIssueTask(startCtx, in)
 	if err != nil {
 		h.logger().Error("temporal did not accept issue workflow", "deliveryId", deliveryID, "error", err)
+		h.markFailed(deliveryID, err)
 		return fmt.Errorf("start Temporal workflow for delivery %s: %w", deliveryID, err)
+	}
+
+	if err := h.markStarted(deliveryID, outcome); err != nil {
+		h.logger().Error("mark delivery started failed", "deliveryId", deliveryID, "error", err)
+		return fmt.Errorf("mark delivery %s started: %w", deliveryID, err)
 	}
 
 	if outcome.Duplicate {
@@ -138,6 +205,33 @@ func (h *IssuesHandler) startTimeout() time.Duration {
 	return defaultStartTimeout
 }
 
+func (h *IssuesHandler) deliveryLease() time.Duration {
+	if h.DeliveryLease > 0 {
+		return h.DeliveryLease
+	}
+	return defaultDeliveryLease
+}
+
+func (h *IssuesHandler) markStarted(deliveryID string, outcome task.StartOutcome) error {
+	if h.Deliveries == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	return h.Deliveries.MarkStarted(ctx, deliveryID, outcome.WorkflowID, outcome.RunID)
+}
+
+func (h *IssuesHandler) markFailed(deliveryID string, cause error) {
+	if h.Deliveries == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := h.Deliveries.MarkFailed(ctx, deliveryID, cause); err != nil {
+		h.logger().Error("mark delivery failed", "deliveryId", deliveryID, "error", err)
+	}
+}
+
 func (h *IssuesHandler) logger() *slog.Logger {
 	if h.Logger != nil {
 		return h.Logger
@@ -169,19 +263,23 @@ type RouterOptions struct {
 	// Secret is the GitHub App webhook secret. Signature verification lives
 	// in the dispatcher (github.ValidatePayload); an empty secret is a
 	// configuration error enforced by the caller.
-	Secret       string
-	Starter      IssueStarter
-	Logger       *slog.Logger
-	StartTimeout time.Duration
+	Secret        string
+	Starter       IssueStarter
+	Logger        *slog.Logger
+	StartTimeout  time.Duration
+	Deliveries    store.DeliveryStore
+	DeliveryLease time.Duration
 }
 
 // NewWebhookRouter returns the http.Handler to mount at /webhooks/github.
 func NewWebhookRouter(opts RouterOptions) http.Handler {
 	return githubapp.NewEventDispatcher(
 		[]githubapp.EventHandler{&IssuesHandler{
-			Starter:      opts.Starter,
-			Logger:       opts.Logger,
-			StartTimeout: opts.StartTimeout,
+			Starter:       opts.Starter,
+			Logger:        opts.Logger,
+			StartTimeout:  opts.StartTimeout,
+			Deliveries:    opts.Deliveries,
+			DeliveryLease: opts.DeliveryLease,
 		}},
 		opts.Secret,
 	)

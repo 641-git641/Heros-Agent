@@ -18,10 +18,16 @@ const (
 	// issues.opened loop.
 	IssueOpenedWorkflowType = "IssueOpenedWorkflow"
 
-	// RecordIssueActivityName is the activity name registered by the worker.
-	// The workflow refers to the activity by this name so that the workflow
-	// package does not need to import the activity implementation.
+	// RecordIssueActivityName is the P0 placeholder activity. It is kept for
+	// the historical smoke test and is not used by the P0.5 workflow.
 	RecordIssueActivityName = "RecordIssue"
+
+	// RunAgentTaskActivityName dispatches one TaskEnvelope to the data-plane
+	// adapter and waits for its terminal result.
+	RunAgentTaskActivityName = "RunAgentTask"
+
+	// MarkDeliveryCompletedActivityName finalizes the Postgres ledger entry.
+	MarkDeliveryCompletedActivityName = "MarkDeliveryCompleted"
 
 	// issueWorkflowIDPrefix namespaces issue workflows inside the Temporal
 	// namespace. Different event types must use different prefixes so that
@@ -36,6 +42,9 @@ var deliveryIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`
 
 // IssueOpened is the Temporal workflow input for a GitHub issues.opened event.
 type IssueOpened struct {
+	// TaskID is the stable adapter task ID. The handler sets it to the
+	// delivery ID for P0.5; later phases may replace it with a UUID.
+	TaskID      string `json:"taskId,omitempty"`
 	DeliveryID  string `json:"deliveryId"`
 	Action      string `json:"action"`
 	Repository  string `json:"repository"`

@@ -22,6 +22,26 @@
 | [go-chi/chi/v5](https://github.com/go-chi/chi) | 控制面 HTTP 路由与中间件 | `go.mod` | v5.5.0 | MIT |
 | [rs/zerolog](https://github.com/rs/zerolog) | go-githubapp 拷贝代码使用的结构化日志 | `go.mod` | v1.35.1 | MIT |
 | [rcrowley/go-metrics](https://github.com/rcrowley/go-metrics) | go-githubapp 拷贝代码使用的指标接口 | `go.mod` | v0.0.0-20250401214520-65e299d6c5c9 | BSD-2-Clause |
+| [jackc/pgx/v5](https://github.com/jackc/pgx) | PostgreSQL 驱动与连接池（投递账本） | `go.mod` | v5.13.0 | MIT |
+| [pressly/goose/v3](https://github.com/pressly/goose) | SQL 迁移执行器，迁移文件嵌入 `cmd/migrate` | `go.mod` | v3.30.2 | MIT |
+| [minio/minio-go/v7](https://github.com/minio/minio-go) | S3 兼容对象存储客户端（artifact 上传/预签名） | `go.mod` | v7.4.1 | Apache-2.0 |
+
+> `sqlc` v1.31.1（MIT）仍是选型目标，但 P0.5 的查询量很小，当前用 pgx 显式 SQL；
+> 补 sqlc 生成时按 `项目编码要求.md` §3 记录版本与生成命令。
+
+## 容器镜像（compose/Dockerfile）
+
+镜像版本在 `Dockerfile` / `compose.yaml` 中固定为 tag；生产部署前应改为 digest。
+
+| 镜像 | 用途 | 版本 | 许可证 |
+| --- | --- | --- | --- |
+| [postgres](https://hub.docker.com/_/postgres) | 业务库与投递账本 | `16-alpine` | PostgreSQL License |
+| [chrislusf/seaweedfs](https://hub.docker.com/r/chrislusf/seaweedfs) | S3 兼容对象存储（本地开发） | `4.56` | Apache-2.0 |
+| [temporalio/server](https://hub.docker.com/r/temporalio/server) | Temporal Server 本地开发 | `1.32.2` | MIT |
+| [temporalio/admin-tools](https://hub.docker.com/r/temporalio/admin-tools) | Temporal schema 初始化（`temporal-sql-tool`） | `1.32.2` | MIT |
+| [temporalio/ui](https://hub.docker.com/r/temporalio/ui) | Temporal Web UI | `2.56.4` | MIT |
+| [golang](https://hub.docker.com/_/golang) | 构建阶段 | `1.26.5-alpine` | Go BSD-3-Clause / Alpine 各组件 |
+| [alpine](https://hub.docker.com/_/alpine) | 运行时基础镜像 | `3.22` | Alpine 各组件许可证 |
 
 ## 本地开发工具（不进入仓库、不参与构建）
 

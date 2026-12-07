@@ -17,6 +17,11 @@ const (
 	defaultTemporalAddress   = "127.0.0.1:7233"
 	defaultTemporalNamespace = "default"
 	defaultWebhookTimeout    = 5 * time.Second
+	defaultDeliveryLease     = 2 * time.Minute
+	defaultAgentAdapterURL   = "http://127.0.0.1:8090"
+	defaultAgentTaskTimeout  = 5 * time.Minute
+	defaultAgentdAddr        = ":8090"
+	defaultAgentdTaskTimeout = 5 * time.Minute
 )
 
 // Config is the resolved control plane configuration.
@@ -36,6 +41,27 @@ type Config struct {
 	// Temporal to acknowledge a workflow start. GitHub times deliveries out
 	// after 10s, so this must stay well below that.
 	WebhookStartTimeout time.Duration
+	// DatabaseURL is the Postgres ledger DSN. Empty disables the durable
+	// ledger and falls back to Temporal-only dedupe (P0 behavior).
+	DatabaseURL string
+	// DeliveryLease is how long a claimed delivery is owned before another
+	// request may retry it. It must exceed the webhook start timeout.
+	DeliveryLease time.Duration
+	// AgentAdapterURL is the data-plane adapter base URL.
+	AgentAdapterURL string
+	// AgentAdapterToken is the shared secret sent to the adapter. Empty is
+	// acceptable only for local development.
+	AgentAdapterToken string
+	// AgentTaskTimeout bounds one adapter task from the worker's perspective.
+	AgentTaskTimeout time.Duration
+}
+
+// AgentdConfig is the data-plane adapter configuration.
+type AgentdConfig struct {
+	Addr        string
+	AuthToken   string
+	Runtime     string
+	TaskTimeout time.Duration
 }
 
 // Load reads the configuration from the environment and applies defaults.
@@ -49,6 +75,21 @@ func Load() Config {
 		TemporalNamespace:   envString("TEMPORAL_NAMESPACE", defaultTemporalNamespace),
 		TemporalTaskQueue:   envString("HERO_TASK_QUEUE", task.TaskQueue),
 		WebhookStartTimeout: envDuration("HERO_WEBHOOK_START_TIMEOUT", defaultWebhookTimeout),
+		DatabaseURL:         os.Getenv("HERO_DATABASE_URL"),
+		DeliveryLease:       envDuration("HERO_DELIVERY_LEASE", defaultDeliveryLease),
+		AgentAdapterURL:     envString("HERO_AGENT_ADAPTER_URL", defaultAgentAdapterURL),
+		AgentAdapterToken:   os.Getenv("HERO_AGENT_ADAPTER_TOKEN"),
+		AgentTaskTimeout:    envDuration("HERO_AGENT_TASK_TIMEOUT", defaultAgentTaskTimeout),
+	}
+}
+
+// LoadAgentd reads the data-plane adapter configuration.
+func LoadAgentd() AgentdConfig {
+	return AgentdConfig{
+		Addr:        envString("HERO_AGENTD_ADDR", defaultAgentdAddr),
+		AuthToken:   os.Getenv("HERO_AGENTD_AUTH_TOKEN"),
+		Runtime:     envString("HERO_AGENTD_RUNTIME", "echo"),
+		TaskTimeout: envDuration("HERO_AGENTD_TASK_TIMEOUT", defaultAgentdTaskTimeout),
 	}
 }
 

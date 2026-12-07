@@ -1,0 +1,20 @@
+# Build context for the Go images. Keep source, go.mod/go.sum, migrations and
+# third_party; exclude local binaries, secrets, tests and documentation.
+.git
+.gitignore
+.gitattributes
+.temporal
+bin
+.env
+.env.*
+*.exe
+**/*_test.go
+docs
+scripts
+README.md
+THIRD_PARTY.md
+人工复审纪要.md
+项目编码要求*.md
+AGENTS.md
+compose.yaml
+deploy

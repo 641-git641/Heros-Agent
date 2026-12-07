@@ -1,23 +1,26 @@
 package workflow
 
 import (
+	"context"
+	"fmt"
 	"testing"
 
 	temporalactivity "go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/testsuite"
 
-	"github.com/641-git641/Hero-Agent/internal/activity"
 	"github.com/641-git641/Hero-Agent/internal/task"
 )
 
-func TestIssueOpenedRunsRecordIssue(t *testing.T) {
+func TestIssueOpenedRunsAgentTask(t *testing.T) {
 	t.Parallel()
 
 	var suite testsuite.WorkflowTestSuite
 	env := suite.NewTestWorkflowEnvironment()
-	env.RegisterActivityWithOptions(activity.RecordIssue, temporalactivity.RegisterOptions{Name: task.RecordIssueActivityName})
+	env.RegisterActivityWithOptions(runAgentTaskStub, temporalactivity.RegisterOptions{Name: task.RunAgentTaskActivityName})
+	env.RegisterActivityWithOptions(markCompletedStub, temporalactivity.RegisterOptions{Name: task.MarkDeliveryCompletedActivityName})
 
 	in := task.IssueOpened{
+		TaskID:      "task-1",
 		DeliveryID:  "delivery-1",
 		Action:      "opened",
 		Repository:  "acme/demo",
@@ -33,24 +36,15 @@ func TestIssueOpenedRunsRecordIssue(t *testing.T) {
 		t.Fatalf("workflow error = %v", err)
 	}
 
-	var out task.IssueResult
+	var out task.AgentResult
 	if err := env.GetWorkflowResult(&out); err != nil {
 		t.Fatalf("get workflow result: %v", err)
 	}
-	if out.Status != "recorded" {
-		t.Errorf("status = %q, want recorded", out.Status)
-	}
-	if out.Repository != "acme/demo" {
-		t.Errorf("repository = %q, want acme/demo", out.Repository)
-	}
-	if out.IssueNumber != 42 {
-		t.Errorf("issue number = %d, want 42", out.IssueNumber)
+	if out.Status != task.ResultSucceeded {
+		t.Errorf("status = %q, want %q", out.Status, task.ResultSucceeded)
 	}
 	if out.Summary == "" {
 		t.Error("summary must not be empty")
-	}
-	if out.RecordedAt == "" {
-		t.Error("recordedAt must not be empty")
 	}
 }
 
@@ -59,7 +53,8 @@ func TestIssueOpenedFailsOnInvalidInput(t *testing.T) {
 
 	var suite testsuite.WorkflowTestSuite
 	env := suite.NewTestWorkflowEnvironment()
-	env.RegisterActivityWithOptions(activity.RecordIssue, temporalactivity.RegisterOptions{Name: task.RecordIssueActivityName})
+	env.RegisterActivityWithOptions(runAgentTaskStub, temporalactivity.RegisterOptions{Name: task.RunAgentTaskActivityName})
+	env.RegisterActivityWithOptions(markCompletedStub, temporalactivity.RegisterOptions{Name: task.MarkDeliveryCompletedActivityName})
 
 	env.ExecuteWorkflow(IssueOpened, task.IssueOpened{DeliveryID: "delivery-2"})
 
@@ -67,3 +62,15 @@ func TestIssueOpenedFailsOnInvalidInput(t *testing.T) {
 		t.Fatal("workflow error = nil, want activity validation error")
 	}
 }
+
+func runAgentTaskStub(_ context.Context, in task.IssueOpened) (task.AgentResult, error) {
+	if in.Repository == "" || in.IssueNumber <= 0 {
+		return task.AgentResult{}, fmt.Errorf("invalid issue task input")
+	}
+	return task.AgentResult{
+		Status:  task.ResultSucceeded,
+		Summary: "echo: " + in.IssueTitle,
+	}, nil
+}
+
+func markCompletedStub(context.Context, string) error { return nil }
